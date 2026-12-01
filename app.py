@@ -10,6 +10,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from m1_core import Furnace, calculate, with_parameters, cubic_A
+from report_pdf import create_report
 
 st.set_page_config(page_title='М1 | Теплопоступления кирпичной топки',
                    page_icon='🔥', layout='wide')
@@ -130,7 +131,7 @@ m4.metric('Макс. невязка',f"{r['max_balance_pct']:.2e} %")
 
 st.info('Q помещения включает стенки, свод, закрытую дверцу и излучение открытого проёма. НЕ включает конвективный обмен газами через открытый проём, пол, основание, вытяжной зонт и теплоту, накопленную в кладке.')
 
-basic,curves,maps,quality=st.tabs(['Результаты','Зависимости','Режимные карты','Проверки и экспорт'])
+basic,curves,maps,quality,methods,compare,report=st.tabs(['Результаты','Зависимости','Режимные карты','Проверки и экспорт','Методика и литература','Сравнение вариантов','PDF-отчёт'])
 
 with basic:
     ca,cb=st.columns([1.2,1.0])
@@ -214,3 +215,111 @@ with quality:
     st.download_button('Скачать результаты (CSV)', pd.DataFrame([r]).to_csv(index=False,sep=';',decimal=',').encode('utf-8-sig'),'M1_result.csv','text/csv')
     st.download_button('Скачать текущие параметры (JSON)',json.dumps(params,ensure_ascii=False,indent=2).encode('utf-8'),'M1_parameters.json','application/json')
     st.download_button('Скачать температурную серию (CSV)',data.to_csv(index=False,sep=';',decimal=',').encode('utf-8-sig'),'M1_temperature_series.csv','text/csv')
+
+# Extra research tools: source transparency, A/B comparison and generated PDF.
+with methods:
+    st.header('Математическая модель М1')
+    st.markdown('М1 оценивает **стационарные теплопоступления** от наружных поверхностей топки и излучение через открытый загрузочный проём. Это не модель полной тепловой мощности печи.')
+    st.subheader('1. Теплопроводность двухслойной кладки')
+    st.latex(r'q=\frac{t_{\rm вн}-t_{\rm сопр}}{\delta_{\rm ш}/\lambda_{\rm ш,ср}}=\frac{t_{\rm сопр}-t_{\rm пов}}{\delta_{\rm т}/\lambda_{\rm т}}')
+    st.latex(r'\lambda_{\rm ш}(t)=0.838+0.000582t')
+    st.caption('Шамот учитывается интегрированием λ(t) по температуре. Температура на сопряжении слоев определяется из непрерывности теплового потока.')
+    st.subheader('2. Конвекция на наружной поверхности')
+    st.latex(r'q_{\rm конв}=\alpha_{\rm конв}(t_{\rm пов}-t_{\rm в})')
+    st.latex(r'\alpha_{\rm конв}=kA(t_{\rm пов})(t_{\rm пов}-t_{\rm огр})^{1/3},\qquad k=1\;\mathrm{(стенки,\ дверца)},\;k=1.3\;\mathrm{(свод)}')
+    st.latex(r'A(t)=-4.276914342\cdot10^{-10}t^3+9.45021501\cdot10^{-7}t^2-0.00102025534t+1.684798607')
+    st.caption('Кубический полином — аппроксимация табл. V.2 первоисточника, а не оригинальная формула автора. Область применения: наружная поверхность 20–980 °C.')
+    st.subheader('3. Излучение с наружных поверхностей')
+    st.latex(r'q_{\rm изл}=\varepsilon\sigma\left[(t_{\rm пов}+273.15)^4-(t_{\rm огр}+273.15)^4\right]')
+    st.subheader('4. Открытый загрузочный проём')
+    st.latex(r'Q_{\rm отв}=\varphi_{\rm отв}\,C_0\left(\frac{T_{\rm г}}{100}\right)^4F_{\rm отв}\,\frac{\tau}{60}')
+    st.caption('Это основной (gross) вариант М1. В диагностическом режиме net используется разность четвертых степеней температур. Значение φ≈0,70 ориентировочно принято по рис. V.2 для базовой геометрии; автоматической интерполяции графика в программе нет.')
+    st.subheader('5. Учет времени работы дверцы')
+    st.latex(r'Q_{\rm двери}=\left(q_{\rm конв,двери}+q_{\rm изл,двери}\right)F_{\rm двери}\left(1-\frac{\tau}{60}\right)')
+    st.markdown('**Источник:** Богословский В. Н., Новожилов В. И., Симаков Б. Д., Титов В. П. *Отопление и вентиляция. Ч. II. Вентиляция*. М.: Стройиздат, 1976, табл. V.2, рис. V.2, пример V.1.')
+    st.link_button('Открыть оцифрованный учебник', 'https://djvu.online/file/tS1AjcDNnrgMU')
+    st.warning('Ограничения: не моделируются конвекция горячих газов через проём, неоднородная температура внутренней поверхности, горение, тепловая инерция и нагрев основания. Коэффициенты материалов и облученности должны быть уточнены для реальной печи.')
+
+with compare:
+    st.header('Сравнение двух вариантов конструкции или режима')
+    st.write('Вариант **A** соответствует текущим параметрам боковой панели. Вариант **B** отличается выбранными характеристиками. Оба варианта рассчитываются одним и тем же модулем М1.')
+    scenarios={
+      'Изменить время открытия дверцы':('opening_minutes','мин/ч',0.0,30.0,1.0),
+      'Изменить температуру газов':('gas_temperature','°C',120.0,1050.0,10.0),
+      'Изменить толщину теплоизоляции':('trepel','мм',50.0,500.0,10.0),
+      'Изменить коэффициент φ':('opening_factor','—',0.3,1.0,0.01),
+      'Изменить ширину проёма':('opening_width','м',0.1,1.8,0.05),
+      'Изменить высоту проёма':('opening_height','м',0.1,1.2,0.05),
+      'Изменить теплопроводность трепела':('trepel_conductivity','Вт/(м·К)',0.05,0.8,0.01),
+    }
+    selection=st.selectbox('Изменяемый параметр варианта B',list(scenarios))
+    field,unit,low,high,step=scenarios[selection]
+    original=getattr(c,field)
+    display_orig=original*1000 if field=='trepel' else original
+    default_value=float(np.clip(display_orig,low,high))
+    valueB=st.number_input('Значение B, '+unit,min_value=float(low),max_value=float(high),value=default_value,step=float(step),key=f'compare_value_{field}')
+    with st.expander('Еще три изменяемых параметра B',expanded=False):
+        bTemp=st.number_input('Температура газов B, °C',min_value=120.0,max_value=1050.0,value=float(t_g),step=10.0)
+        bTime=st.number_input('Открытие B, мин/ч',min_value=0.0,max_value=30.0,value=float(duration),step=1.0)
+        bPhi=st.number_input('Коэффициент φ варианта B',min_value=0.3,max_value=1.0,value=float(factor),step=0.01)
+    newvalue=float(valueB)/1000 if field=='trepel' else float(valueB)
+    overrides={'gas_temperature':bTemp,'opening_minutes':bTime,'opening_factor':bPhi}
+    overrides[field]=newvalue
+    cB=with_parameters(c,**overrides)
+    try:
+        rB=calculate(cB)
+    except ValueError as exc:
+        st.error(f'Для варианта B расчет невозможен: {exc}')
+        st.stop()
+    st.session_state['m1_variant_b']=asdict(cB)
+    st.session_state['m1_variant_b_result']=rB
+    if (cB.opening_width,cB.opening_height,cB.chamotte,cB.trepel)!=(c.opening_width,c.opening_height,c.chamotte,c.trepel):
+        st.warning('Изменилась геометрия: коэффициент диафрагмирования варианта B нужно обосновать заново по графику Богословского.')
+    c1,c2,c3=st.columns(3)
+    c1.metric('Вариант A',f"{r['Q_total_kW']:.3f} кВт")
+    c2.metric('Вариант B',f"{rB['Q_total_kW']:.3f} кВт")
+    c3.metric('Разность B − A',f"{rB['Q_total_kW']-r['Q_total_kW']:+.3f} кВт",f"{(rB['Q_total_kW']/r['Q_total_kW']-1)*100:+.2f}%",delta_color='inverse')
+    keys=['Q_walls_kW','Q_roof_kW','Q_door_kW','Q_open_kW']
+    labels=['Стенки','Свод','Дверца','Проём']
+    fig=go.Figure()
+    fig.add_trace(go.Bar(name='A',x=labels,y=[r[k] for k in keys]))
+    fig.add_trace(go.Bar(name='B',x=labels,y=[rB[k] for k in keys]))
+    fig.update_layout(barmode='group')
+    st.plotly_chart(chart_layout(fig,'Структура теплопоступлений: A / B','Элемент','кВт'),use_container_width=True)
+    sample=np.linspace(max(120.,min(c.gas_temperature,cB.gas_temperature)-80),min(1050.,max(c.gas_temperature,cB.gas_temperature)+80),25)
+    lineA=sweep(asdict(c),'gas_temperature',tuple(np.round(sample,3)))
+    lineB=sweep(asdict(cB),'gas_temperature',tuple(np.round(sample,3)))
+    fig=go.Figure()
+    fig.add_trace(go.Scatter(x=sample,y=lineA['Q_total_kW'],name='A',mode='lines'))
+    fig.add_trace(go.Scatter(x=sample,y=lineB['Q_total_kW'],name='B',mode='lines'))
+    st.plotly_chart(chart_layout(fig,'Зависимость от температуры газов — два варианта','Температура газов, °C','кВт'),use_container_width=True)
+    comparison=pd.DataFrame({'Составляющая':labels+['Итого'], 'A, кВт':[r[k] for k in keys]+[r['Q_total_kW']], 'B, кВт':[rB[k] for k in keys]+[rB['Q_total_kW']]})
+    comparison['Разность, кВт']=comparison['B, кВт']-comparison['A, кВт']
+    st.dataframe(comparison,use_container_width=True,hide_index=True)
+    st.download_button('Скачать сравнение (CSV)',comparison.to_csv(index=False,sep=';',decimal=',').encode('utf-8-sig'),'M1_comparison_AB.csv','text/csv')
+
+with report:
+    st.header('Автоматический научно-технический отчет PDF')
+    st.write('В отчет входят исходные параметры, результаты A/B, график зависимости от температуры газов, методические формулы, источник и границы применимости.')
+    report_name=st.text_input('Заголовок отчета','Расчет теплопоступлений от кирпичной топки по методике М1')
+    note=st.text_area('Комментарий к расчету (необязательно)','')
+    compare_pdf=st.checkbox('Включить вариант B из вкладки «Сравнение вариантов»',value=True)
+    if compare_pdf:
+        if 'm1_variant_b' in st.session_state:
+            c_report_b=Furnace(**st.session_state['m1_variant_b'])
+            st.caption('Для варианта B используются настройки из вкладки «Сравнение вариантов».')
+        else:
+            c_report_b=c
+            st.info('Вариант B пока не настроен: в отчет войдут два одинаковых варианта. Сначала откройте вкладку сравнения.')
+    else:
+        c_report_b=c
+    if st.button('Подготовить PDF-отчет',type='primary'):
+        try:
+            report_bytes=create_report(c,c_report_b,title=report_name,notes=note)
+            st.session_state['m1_pdf_bytes']=report_bytes
+            st.success('Отчет сформирован. Скачайте PDF ниже.')
+        except Exception as exc:
+            st.error(f'Не удалось сформировать PDF: {exc}')
+    if 'm1_pdf_bytes' in st.session_state:
+        st.download_button('Скачать PDF',st.session_state['m1_pdf_bytes'],file_name='M1_technical_report.pdf',mime='application/pdf')
+    st.caption('Для воспроизводимости PDF формируется при нажатии кнопки. Если изменить параметры после генерации, создайте отчет заново.')
